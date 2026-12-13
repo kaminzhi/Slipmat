@@ -549,7 +549,6 @@ pub enum AppMsg {
     SetTheme(u32),
     SetAccent(crate::style::Accent),
     /// Whether the cover is painted behind the player (#145).
-    SetPlayerBackdrop(bool),
     SetNotifyTrackChange(bool),
     ToggleQueue,
     /// A library row was activated; the position is resolved immediately.
@@ -595,6 +594,23 @@ pub enum AppMsg {
         at: usize,
         id: String,
     },
+    /// Open the FairPlay Apple ID login dialog.
+    #[allow(dead_code)]
+    FairPlaySignIn,
+    /// Submit Apple ID credentials for FairPlay auth.
+    FairPlayAuth {
+        username: String,
+        password: String,
+    },
+    /// The daemon is asking for a 2FA code.
+    FairPlayChallenge(String),
+    /// Answer the 2FA challenge.
+    FairPlayChallengeReply(String),
+    /// Auth finished.
+    FairPlayAuthResult {
+        success: bool,
+        detail: String,
+    },
 }
 
 #[derive(Debug)]
@@ -605,13 +621,7 @@ pub enum CommandMsg {
     Daemon(daemon::Incoming),
     /// Cover art is on disk. `None` when the fetch failed — a missing cover is
     /// cosmetic and must not become a toast.
-    Artwork {
-        path: Option<PathBuf>,
-        /// A tiny copy of the cover, to go behind the bar and the drawer.
-        /// Carried here rather than in its own message because the cover and
-        /// what is drawn from it must be applied together.
-        backdrop: Option<PathBuf>,
-    },
+    Artwork { path: Option<PathBuf> },
     /// A page's header art is on disk, or could not be fetched.
     PageArtwork { page: u64, path: Option<PathBuf> },
     /// The artwork sweep finished. It logs its own numbers; this exists so the
@@ -2148,7 +2158,6 @@ impl AppModel {
                 self.pending_start = None;
                 self.last_item = None;
                 slipmat_core::session::clear();
-                crate::style::set_backdrop(None);
             }
             AppMsg::JumpTo { at, id } => match self.queue_index_at(at, &id) {
                 Some(index) => {
@@ -2174,13 +2183,6 @@ impl AppModel {
                 // Live: the provider is replaced, and every widget already
                 // referencing the accent variables repaints itself.
                 crate::style::set_accent(accent);
-            }
-            AppMsg::SetPlayerBackdrop(on) => {
-                self.settings.player_backdrop = on;
-                self.settings.save();
-                // Live, like the accent. `style` still knows which cover is
-                // showing, so turning it back on needs no track change first.
-                crate::style::set_backdrop_enabled(on);
             }
             AppMsg::SetSort(sort) => {
                 let mut current = self.sorts.get(self.view);
@@ -2218,6 +2220,7 @@ impl AppModel {
             } => {
                 tracing::info!(%library_id, "removing from library");
                 self.ask(Request::Write {
+                    kind: Default::default(),
                     action: WriteAction::RemoveFromLibrary,
                     id: library_id,
                 });
@@ -2231,6 +2234,7 @@ impl AppModel {
             AppMsg::Unfavorite { catalog_id } => {
                 tracing::info!(%catalog_id, "removing favourite");
                 self.ask(Request::Write {
+                    kind: Default::default(),
                     action: WriteAction::Unfavorite,
                     id: catalog_id.clone(),
                 });
@@ -2251,6 +2255,7 @@ impl AppModel {
                 // MusicKit — only it can do the second, and only it has the
                 // tokens for the first.
                 self.ask(Request::Write {
+                    kind: Default::default(),
                     action: match action {
                         LibraryAction::Favorite => WriteAction::Favorite,
                         LibraryAction::AddToLibrary => WriteAction::AddToLibrary,
@@ -2294,6 +2299,25 @@ impl AppModel {
             AppMsg::PlayFrom(index) => {
                 let visible = self.visible_entries();
                 self.play_entries(&visible, index, PlayMode::Clicked);
+            }
+            AppMsg::FairPlaySignIn => {
+                self.show_fairplay_login(root, &sender);
+            }
+            AppMsg::FairPlayAuth { username, password } => {
+                self.ask(Request::FairPlayAuth { username, password });
+            }
+            AppMsg::FairPlayChallenge(prompt) => {
+                self.show_fairplay_2fa(root, &sender, &prompt);
+            }
+            AppMsg::FairPlayChallengeReply(code) => {
+                self.ask(Request::FairPlayChallengeReply { code });
+            }
+            AppMsg::FairPlayAuthResult { success, detail } => {
+                if success {
+                    self.toast("FairPlay authentication succeeded");
+                } else {
+                    self.toast(&format!("FairPlay authentication failed: {detail}"));
+                }
             }
         }
     }
@@ -2376,7 +2400,7 @@ impl AppModel {
                     target.set_artwork(&path);
                 }
             }
-            CommandMsg::Artwork { path, backdrop } => {
+            CommandMsg::Artwork { path } => {
                 if path.as_deref() != self.art_for.as_deref().map(std::path::Path::new) {
                     tracing::debug!("discarding artwork for a track that moved on");
                     return;
@@ -2386,9 +2410,6 @@ impl AppModel {
                     tracing::debug!("artwork unavailable");
                 }
                 self.art_path = path.clone();
-                // Put the cover behind the player. Scaled off the GTK thread
-                // alongside the fetch, so this is only the CSS swap.
-                crate::style::set_backdrop(backdrop.as_deref());
                 self.now_playing
                     .emit(NowPlayingInput::ArtworkReady(path.clone()));
                 self.player_view.emit(PlayerViewInput::Artwork(path));
@@ -2505,7 +2526,6 @@ impl AppModel {
         self.sync_tick(sender);
         self.now_playing.emit(NowPlayingInput::ArtworkReady(None));
         self.player_view.emit(PlayerViewInput::Artwork(None));
-        crate::style::set_backdrop(None);
         self.push_snapshot();
     }
 
@@ -2519,11 +2539,22 @@ impl AppModel {
         match (matches!(self.stage, Stage::SignedOut), &self.onboarding) {
             (true, None) => self.onboarding = Some(self.present_onboarding(sender, root)),
             (false, Some(dialog)) => {
-                // `can_close` is false, so it will not go on its own.
                 dialog.force_close();
                 self.onboarding = None;
+                self.maybe_prompt_fairplay_auth(root, sender);
             }
             _ => {}
+        }
+    }
+
+    fn maybe_prompt_fairplay_auth(
+        &self,
+        root: &adw::ApplicationWindow,
+        sender: &ComponentSender<Self>,
+    ) {
+        use slipmat_core::player::PlaybackBackend;
+        if self.settings.playback_backend == PlaybackBackend::FairPlay {
+            self.show_fairplay_login(root, sender);
         }
     }
 
@@ -2553,6 +2584,7 @@ mod tests {
             title: title.into(),
             favorite: false,
             in_library: false,
+            popular: false,
             library_id: None,
             date_added: String::new(),
             year: String::new(),

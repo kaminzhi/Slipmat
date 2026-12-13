@@ -2,9 +2,12 @@
 resolver = "3"
 members = [
     "crates/slipmat-core",
+    "crates/slipmat-drm",
     "crates/slipmatd",
     "crates/slipmat",
     "crates/climat",
+    "crates/slipmat-gpui",
+    "crates/slipmat-remote",
 ]
 
 # Shared so the two crates cannot drift apart on a version.
@@ -37,3 +40,16 @@ tokio = { version = "1", features = [
     "signal",
 ] }
 tracing = "0.1"
+
+# gpui, taffy and the text shaper unoptimised redraw at a fraction of their
+# speed, and a debug window stuttered on every click. Dependencies are built
+# optimised even in a debug build; Slipmat's own crates stay quick to compile.
+[profile.dev.package."*"]
+opt-level = 2
+
+# Smaller and leaner to run: one optimisation pass across crates, and no
+# debug info in what ships (symbols stay, so a backtrace still names frames).
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

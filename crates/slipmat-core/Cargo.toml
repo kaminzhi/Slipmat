@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 libc = "0.2"
+slipmat-drm = { path = "../slipmat-drm" }
 
 # NOTE: 0.9 -> 0.10 (Apr 2026) changed the API. Do not trust training data for
 # it; check https://docs.rs/mpris-server/0.10 before writing a call.
@@ -19,3 +20,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+# The cover's colour, for clients that tint themselves to the record. JPEG and
+# PNG only: the artwork cache holds nothing else.
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }

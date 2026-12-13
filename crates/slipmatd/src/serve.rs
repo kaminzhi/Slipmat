@@ -11,8 +11,9 @@ use slipmat_core::artwork;
 use slipmat_core::catalog;
 use slipmat_core::entry::Entry;
 use slipmat_core::ipc::{
-    self, CatalogFilter, Event, PageKind, Request, Stage, Transport, WriteAction,
+    self, CatalogFilter, Event, LibraryKind, PageKind, Request, Stage, Transport, WriteAction,
 };
+use slipmat_core::lyrics::{self, Lyrics, Query as LyricsQuery};
 use slipmat_core::music::client::Client;
 use slipmat_core::music::types::Artwork;
 use slipmat_core::player::protocol::{Command, Event as PlayerEvent, PlaybackState};
@@ -54,6 +55,25 @@ pub struct Daemon {
     /// Replaced on every respawn, so everything holding an `Rc<Daemon>` keeps
     /// talking to whichever sidecar is alive now.
     pub sidecar: RefCell<Option<sidecar::Handle>>,
+    /// The sidecar put down while FairPlay plays, and what waits for it.
+    pub parking: crate::park::Parking,
+    /// Which playback backend to use. Read at startup and carried for the
+    /// session: in FairPlay mode the sidecar only harvests tokens, and is
+    /// parked between harvests (see `park.rs`).
+    pub playback_backend: slipmat_core::player::PlaybackBackend,
+    /// The FairPlay player, when the backend is FairPlay and tokens have
+    /// arrived. `None` otherwise, including while the sidecar is still
+    /// harvesting the first set of tokens.
+    pub fairplay: RefCell<Option<slipmat_core::player::fairplay::FairPlayPlayer>>,
+    /// Sender for 2FA challenge replies during FairPlay auth. The auth thread
+    /// blocks on the receiver; a client answers with `FairPlayChallengeReply`.
+    pub fairplay_challenge_tx: RefCell<Option<std::sync::mpsc::Sender<String>>>,
+    /// Titles, artists and artwork for the catalog ids the FairPlay player plays.
+    pub fairplay_known: RefCell<crate::fairplay::Known>,
+    /// Signing in from the stored session; no password is asked for meanwhile.
+    pub fairplay_resuming: std::cell::Cell<bool>,
+    /// The last track autoplay was asked to carry on from, so it is asked once.
+    pub autoplay_seed: RefCell<Option<String>>,
     pub events: broadcast::Sender<Event>,
     /// Whether the session has been put back since the current sidecar started.
     pub restored: std::cell::Cell<bool>,
@@ -90,6 +110,23 @@ pub struct Daemon {
     /// The artwork template already fetched, so a 500ms tick does not ask again
     /// for a file that is on disk.
     pub art_for: RefCell<Option<String>>,
+    /// The track the lyrics are for, and the lyrics once they land. Kept here
+    /// rather than refetched per client: every window shows the same song.
+    pub lyrics: RefCell<(Option<String>, Option<Lyrics>)>,
+    /// Whether any client has ever asked for lyrics. Until one does, nothing
+    /// is looked up: a client that never shows them should not cost a request
+    /// per track, least of all one that leaves Apple for LRCLIB.
+    pub lyrics_wanted: std::cell::Cell<bool>,
+    /// Discord's "Listening to", when a person has turned it on.
+    pub presence: RefCell<Option<crate::discord::Handle>>,
+    /// Connections that said they are a window, so the tray knows whether
+    /// "show" means bringing one forward or starting one.
+    pub windows: std::cell::Cell<usize>,
+    /// The storefront's name, by its code, once Apple has said it.
+    pub region: RefCell<Option<(String, String)>>,
+    /// The tray icon, and what it was last told is playing.
+    pub tray: RefCell<Option<crate::tray::Handle>>,
+    pub tray_shows: RefCell<crate::tray::Playing>,
     /// Clients currently connected. The sidecar is only worth holding while
     /// somebody is listening, or something is playing for them to come back to.
     pub clients: std::cell::Cell<usize>,
@@ -109,7 +146,15 @@ pub struct Daemon {
 impl Daemon {
     pub fn send(&self, cmd: Command) {
         match self.sidecar.borrow().as_ref() {
-            Some(handle) => handle.send(cmd),
+            Some(handle) => {
+                self.parking.sent();
+                handle.send(cmd);
+            }
+            None if self.parking.is_parked() => {
+                tracing::info!(cmd = cmd.name(), "waking the parked sidecar");
+                self.parking.hold(cmd);
+                self.wake.notify_one();
+            }
             // Only reachable in the moment between a client connecting and the
             // sidecar coming back — under three seconds, and nothing has been
             // drawn yet for anyone to click.
@@ -130,7 +175,7 @@ impl Daemon {
     }
 
     /// A client for Apple's API, if the tokens for one have arrived.
-    fn client(&self) -> Option<Client> {
+    pub(crate) fn client(&self) -> Option<Client> {
         let model = self.model.borrow();
         let tokens = model.tokens.as_ref()?;
         Some(Client::new(
@@ -158,6 +203,74 @@ impl Daemon {
         if let Some(mpris) = self.mpris.borrow().as_ref() {
             mpris.update(bus::state(self));
         }
+        if let Some(presence) = self.presence.borrow().as_ref() {
+            // Sent every time and filtered there: what is worth an update to
+            // Discord is its rule, not the publisher's.
+            presence.send_replace(self.presence());
+        }
+        self.sync_tray();
+    }
+
+    /// Tell the tray what is playing — only when that changed, since this
+    /// runs on every position tick and each update is a D-Bus signal.
+    fn sync_tray(&self) {
+        let Some(handle) = self.tray.borrow().clone() else {
+            return;
+        };
+        let now = {
+            let snap = self.model.borrow().snapshot();
+            crate::tray::Playing {
+                title: snap.title,
+                artist: snap.artist,
+                playing: snap.playing,
+            }
+        };
+        if *self.tray_shows.borrow() == now {
+            return;
+        }
+        *self.tray_shows.borrow_mut() = now.clone();
+        tokio::task::spawn_local(async move {
+            handle.update(|tray| tray.show(now)).await;
+        });
+    }
+
+    /// What Discord should show: the current track with its cover, its place
+    /// in time and in the queue, and its quality; nothing when none is.
+    fn presence(&self) -> Option<crate::discord::Presence> {
+        let model = self.model.borrow();
+        let snap = model.snapshot();
+        if snap.title.is_empty() {
+            return None;
+        }
+        let item = model.current_item()?;
+        let start_ms = crate::discord::now_ms() - snap.position_ms as i64;
+        Some(crate::discord::Presence {
+            track: snap.track_id.clone().unwrap_or_default(),
+            title: snap.title,
+            artist: snap.artist,
+            album: snap.album,
+            // Apple's own image URL: Discord fetches it, so the file on disk
+            // is no use to it.
+            cover: item
+                .artwork_template
+                .as_ref()
+                .map(|t| Artwork::new(t.clone()).url(512)),
+            link: item
+                .catalog_id
+                .as_ref()
+                .map(|id| format!("https://music.apple.com/song/{id}")),
+            start_ms,
+            end_ms: start_ms + snap.duration_ms as i64,
+            paused: !snap.playing,
+            quality: match (&snap.quality_codec, snap.quality_kbps) {
+                (Some(codec), Some(kbps)) => Some(format!("{codec} · {kbps} kbps")),
+                (Some(codec), None) => Some(codec.clone()),
+                (None, Some(kbps)) => Some(format!("{kbps} kbps")),
+                (None, None) => None,
+            },
+            place: Some((model.player.queue_position + 1, model.player.queue.len()))
+                .filter(|&(at, of)| at <= of),
+        })
     }
 }
 
@@ -188,6 +301,7 @@ pub async fn run() -> Result<()> {
     let daemon = Rc::new(Daemon {
         model: RefCell::new(Model::new()),
         sidecar: RefCell::new(Some(handle)),
+        parking: crate::park::Parking::default(),
         events,
         restored: std::cell::Cell::new(false),
         restarts: std::cell::Cell::new(0),
@@ -203,16 +317,49 @@ pub async fn run() -> Result<()> {
         authorization_generation: std::cell::Cell::new(0),
         automatic_refresh: std::cell::Cell::new(None),
         art_for: RefCell::new(None),
+        lyrics: RefCell::new((None, None)),
+        lyrics_wanted: std::cell::Cell::new(false),
+        presence: RefCell::new(None),
+        windows: std::cell::Cell::new(0),
+        region: RefCell::new(None),
+        tray: RefCell::new(None),
+        tray_shows: RefCell::new(Default::default()),
         clients: std::cell::Cell::new(0),
         idle: std::cell::Cell::new(false),
         wake: tokio::sync::Notify::new(),
         quitting: tokio::sync::Notify::new(),
         mixer: crate::mixer::Mixer::start(),
+        playback_backend: crate::prefs::playback_backend(),
+        fairplay: RefCell::new(None),
+        fairplay_challenge_tx: RefCell::new(None),
+        fairplay_known: RefCell::default(),
+        autoplay_seed: RefCell::default(),
+        fairplay_resuming: std::cell::Cell::new(false),
     });
 
     // After the `Rc` exists: MPRIS holds one so a button on a bar can reach the
     // sidecar.
     *daemon.mpris.borrow_mut() = Some(bus::start(&daemon));
+    match crate::discord::client_id() {
+        Some(id) => *daemon.presence.borrow_mut() = Some(crate::discord::start(id)),
+        None => tracing::info!("discord presence is turned off"),
+    }
+    crate::park::start(&daemon);
+    crate::remote::start();
+    if let Err(err) = slipmat_core::app_icon::apply() {
+        tracing::warn!("app icon: {err:#}");
+    }
+    let tray_daemon = daemon.clone();
+    tokio::task::spawn_local(async move {
+        let Some((handle, mut chosen)) = crate::tray::start().await else {
+            return;
+        };
+        *tray_daemon.tray.borrow_mut() = Some(handle);
+        tray_daemon.sync_tray();
+        while let Some(action) = chosen.recv().await {
+            on_tray(&tray_daemon, action);
+        }
+    });
 
     // Accept loop: one task per client, each holding a handle to the daemon.
     let accepting = daemon.clone();
@@ -229,7 +376,7 @@ pub async fn run() -> Result<()> {
                         // being unwanted, it is wanted again. Woken on connect
                         // rather than on the first command, so it is ready by
                         // the time anything has been drawn to click.
-                        if daemon.sidecar.borrow().is_none() {
+                        if daemon.sidecar.borrow().is_none() && !daemon.parking.is_parked() {
                             daemon.wake.notify_one();
                         }
                         if let Err(err) = client(stream, daemon.clone()).await {
@@ -352,12 +499,18 @@ pub async fn run() -> Result<()> {
                 Incoming::Unparsed(line) => {
                     tracing::warn!(%line, "sidecar sent a line we could not parse")
                 }
+                Incoming::Died(_) if daemon.parking.is_parked() => break,
                 Incoming::Died(why) => {
                     tracing::error!(%why, "sidecar died");
                     daemon.publish(Event::Stage(Stage::Broken { detail: why }));
                     break;
                 }
             }
+        }
+
+        if daemon.parking.is_parked() {
+            incoming = wake_parked(&daemon, incoming).await;
+            continue;
         }
 
         // **The player is gone, so nothing is playing.** Carrying the last
@@ -412,6 +565,49 @@ pub async fn run() -> Result<()> {
                 }));
             }
         }
+    }
+}
+
+/// Wait to be asked, then start a sidecar beside a FairPlay player that never
+/// stopped: the stage, tokens and queue all stand, so none of the restart's
+/// resetting applies, and the session is already restored.
+async fn wake_parked(
+    daemon: &Rc<Daemon>,
+    old: tokio::sync::mpsc::UnboundedReceiver<Incoming>,
+) -> tokio::sync::mpsc::UnboundedReceiver<Incoming> {
+    tracing::info!("sidecar parked; FairPlay plays on without it");
+    daemon.wake.notified().await;
+    let held = daemon.parking.unpark();
+    match sidecar::spawn() {
+        Ok((handle, rx)) => {
+            for cmd in held {
+                handle.send(cmd);
+            }
+            *daemon.sidecar.borrow_mut() = Some(handle);
+            rx
+        }
+        Err(err) => {
+            tracing::error!(?err, "could not wake the parked sidecar");
+            daemon.publish(Event::Error {
+                detail: format!("Could not start Apple's web layer: {err}"),
+            });
+            for cmd in held {
+                daemon.parking.hold(cmd);
+            }
+            daemon.parking.repark();
+            old
+        }
+    }
+}
+
+/// The ids a new queue leaves out. MusicKit's `NOT_FOUND`s say nothing about
+/// FairPlay, which decrypts what MusicKit refused — the first fifteen songs
+/// of a real library were among them — so they only apply to the sidecar.
+fn unplayable(daemon: &Daemon) -> std::collections::HashSet<String> {
+    use slipmat_core::player::PlaybackBackend;
+    match daemon.playback_backend {
+        PlaybackBackend::Sidecar => daemon.model.borrow().dead_ids.clone(),
+        PlaybackBackend::FairPlay => Default::default(),
     }
 }
 
@@ -525,8 +721,16 @@ fn on_event(daemon: &Rc<Daemon>, event: PlayerEvent) {
         PlayerEvent::HookReady { authorized, .. } => {
             daemon.restarts.set(0);
             set_authorization(daemon, *authorized);
+            if *authorized {
+                apply_autoplay(daemon);
+            }
         }
-        PlayerEvent::Authorization { authorized } => set_authorization(daemon, *authorized),
+        PlayerEvent::Authorization { authorized } => {
+            set_authorization(daemon, *authorized);
+            if *authorized {
+                apply_autoplay(daemon);
+            }
+        }
         PlayerEvent::SignedOut => set_authorization(daemon, false),
         PlayerEvent::HookFailed { detail } => {
             let stage = Stage::Broken {
@@ -562,6 +766,11 @@ fn on_event(daemon: &Rc<Daemon>, event: PlayerEvent) {
         } => {
             if *ok {
                 tracing::info!(%kind, %id, "library write settled");
+                if kind == "remove" {
+                    daemon.publish(Event::Notice {
+                        text: "Removed from your library".into(),
+                    });
+                }
                 refresh_library(daemon);
             } else {
                 tracing::warn!(%kind, %id, %detail, "library write refused");
@@ -588,11 +797,15 @@ fn on_event(daemon: &Rc<Daemon>, event: PlayerEvent) {
             );
             daemon.model.borrow_mut().tokens = Some(tokens.clone());
             maybe_refresh_library(daemon);
+            // A lookup held back for want of a token can go now. Cheap when
+            // there is none: it returns at once for a track already looked up.
+            fetch_lyrics(daemon);
+            maybe_init_fairplay(daemon);
         }
         _ => {}
     }
 
-    if signed_out {
+    if signed_out || mirrors_musickit_over_fairplay(daemon, &event) {
         return;
     }
 
@@ -635,6 +848,7 @@ fn on_event(daemon: &Rc<Daemon>, event: PlayerEvent) {
         // run — a SIGKILL, a session ending badly.
         save_session(daemon);
         fetch_artwork(daemon);
+        fetch_lyrics(daemon);
     }
     if let Some(cmd) = daemon.after_apply.take() {
         heal::play_did_nothing(daemon, &cmd);
@@ -644,6 +858,22 @@ fn on_event(daemon: &Rc<Daemon>, event: PlayerEvent) {
     heal::verify_start(daemon);
 
     daemon.publish_snapshot();
+}
+
+/// MusicKit's own playback, while FairPlay is the player. It is sent no
+/// playback commands, so its queue is empty and its state stopped — and a
+/// sidecar woken from parking reports exactly that over a queue FairPlay is
+/// still playing.
+fn mirrors_musickit_over_fairplay(daemon: &Daemon, event: &PlayerEvent) -> bool {
+    daemon.playback_backend == slipmat_core::player::PlaybackBackend::FairPlay
+        && matches!(
+            event,
+            PlayerEvent::PlaybackState { .. }
+                | PlayerEvent::NowPlaying { .. }
+                | PlayerEvent::Position { .. }
+                | PlayerEvent::Queue(_)
+                | PlayerEvent::Quality { .. }
+        )
 }
 
 fn set_authorization(daemon: &Rc<Daemon>, authorized: bool) {
@@ -690,6 +920,7 @@ fn clear_account_state(daemon: &Daemon) {
     daemon.restart_at.borrow_mut().take();
     daemon.after_apply.take();
     daemon.art_for.borrow_mut().take();
+    *daemon.lyrics.borrow_mut() = (None, None);
     slipmat_core::library_cache::clear();
     slipmat_core::session::clear();
 
@@ -711,10 +942,22 @@ fn needs_opening(daemon: &Daemon) -> bool {
     model.player.now_playing.is_none() && !model.player.queue.is_empty()
 }
 
+/// Counts a window for as long as its connection lasts, however it ends.
+struct WindowCount(Rc<Daemon>, bool);
+
+impl Drop for WindowCount {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.windows.set(self.0.windows.get().saturating_sub(1));
+        }
+    }
+}
+
 async fn client(stream: UnixStream, daemon: Rc<Daemon>) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
     let mut feed: Option<broadcast::Receiver<Event>> = None;
+    let mut window = WindowCount(daemon.clone(), false);
 
     loop {
         // Either the client says something, or — once subscribed — the daemon
@@ -722,7 +965,13 @@ async fn client(stream: UnixStream, daemon: Rc<Daemon>) -> Result<()> {
         let outgoing = tokio::select! {
             biased;
             line = lines.next_line() => match line? {
-                Some(line) => answer(&line, &daemon, &mut feed),
+                Some(line) => {
+                    if !window.1 && matches!(serde_json::from_str(&line), Ok(Request::Window)) {
+                        window.1 = true;
+                        daemon.windows.set(daemon.windows.get() + 1);
+                    }
+                    answer(&line, &daemon, &mut feed)
+                }
                 None => return Ok(()), // client hung up
             },
             event = recv(&mut feed) => Some(event?),
@@ -763,31 +1012,72 @@ fn answer(
             });
         }
     };
+    // The kind only: some requests carry an Apple ID password.
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let kind = serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .and_then(|v| v.get("req")?.as_str().map(str::to_owned));
+        tracing::debug!(kind = kind.as_deref().unwrap_or("?"), "request");
+    }
 
     match request {
         Request::Subscribe => {
             if feed.is_none() {
                 *feed = Some(daemon.events.subscribe());
             }
+            if let Some(ref fp) = *daemon.fairplay.borrow()
+                && !fp.is_ready()
+                && !daemon.fairplay_resuming.get()
+            {
+                daemon.publish(Event::FairPlayAuthNeeded);
+            }
             // The first thing a subscriber gets is where things stand, so it
             // never has to draw an empty bar waiting for a change.
             Some(Event::Snapshot(daemon.model.borrow().snapshot()))
         }
         Request::Snapshot => Some(Event::Snapshot(daemon.model.borrow().snapshot())),
+        Request::Lyrics => {
+            daemon.lyrics_wanted.set(true);
+            fetch_lyrics(daemon);
+            let (track_id, lyrics) = daemon.lyrics.borrow().clone();
+            Some(Event::Lyrics { track_id, lyrics })
+        }
         Request::Stage => Some(Event::Stage(daemon.model.borrow().stage.clone())),
         Request::Queue => {
             let (items, position) = daemon.model.borrow().queue();
             Some(Event::Queue { items, position })
         }
         Request::JumpTo { index } => {
-            // Nothing pending: there is no new queue to verify against.
+            use slipmat_core::player::PlaybackBackend;
+            tracing::info!(index, "jumping within the queue");
             *daemon.pending_start.borrow_mut() = None;
             daemon.restart_at.borrow_mut().take();
-            daemon.send(Command::ChangeToIndex { index });
-            // Clicking a row is a request to *play* it, and
-            // `changeToMediaAtIndex` only moves the cursor.
-            if !daemon.model.borrow().player.state.is_playing() {
-                daemon.send(Command::Play);
+            match daemon.playback_backend {
+                PlaybackBackend::FairPlay => {
+                    use slipmat_core::player::fairplay::FairPlayCommand;
+                    if let Some(ref fp) = *daemon.fairplay.borrow() {
+                        let model = daemon.model.borrow();
+                        let ids: Vec<String> = model
+                            .player
+                            .queue
+                            .iter()
+                            .filter_map(|item| item.catalog_id.clone())
+                            .collect();
+                        drop(model);
+                        crate::fairplay::learn_queue(daemon, &ids);
+                        fp.send(FairPlayCommand::SetQueue {
+                            catalog_ids: ids,
+                            start: index,
+                            start_playing: true,
+                        });
+                    }
+                }
+                PlaybackBackend::Sidecar => {
+                    daemon.send(Command::ChangeToIndex { index });
+                    if !daemon.model.borrow().player.state.is_playing() {
+                        daemon.send(Command::Play);
+                    }
+                }
             }
             None
         }
@@ -832,6 +1122,10 @@ fn answer(
             open_page(daemon, kind, id);
             None
         }
+        Request::OpenArtist { name } => {
+            open_artist(daemon, name);
+            None
+        }
         Request::Quit => {
             // Counted around the connection, so this client is in the total.
             // Anyone else attached is a window that would lose its player.
@@ -854,9 +1148,8 @@ fn answer(
             None
         }
         Request::Enqueue { ids, next } => {
-            // Filtered, because a dead id rejects the whole insert the same way
-            // it rejects a whole queue.
-            let dead = daemon.model.borrow().dead_ids.clone();
+            use slipmat_core::player::PlaybackBackend;
+            let dead = unplayable(daemon);
             let songs: Vec<String> = ids.into_iter().filter(|id| !dead.contains(id)).collect();
             if songs.is_empty() {
                 return Some(Event::Error {
@@ -864,19 +1157,29 @@ fn answer(
                 });
             }
             tracing::info!(count = songs.len(), next, "enqueueing");
-            daemon.send(if next {
-                Command::PlayNext { songs }
-            } else {
-                Command::PlayLater { songs }
-            });
+            match daemon.playback_backend {
+                PlaybackBackend::FairPlay => {
+                    use slipmat_core::player::fairplay::FairPlayCommand;
+                    crate::fairplay::learn_queue(daemon, &songs);
+                    if let Some(ref fp) = *daemon.fairplay.borrow() {
+                        fp.send(FairPlayCommand::Enqueue {
+                            catalog_ids: songs,
+                            next,
+                        });
+                    }
+                }
+                PlaybackBackend::Sidecar => {
+                    daemon.send(if next {
+                        Command::PlayNext { songs }
+                    } else {
+                        Command::PlayLater { songs }
+                    });
+                }
+            }
             None
         }
         Request::RemoveFromQueue { index } => {
-            // **MusicKit will not remove the track it is playing**, and says
-            // nothing when asked to: `queue.remove(current)` returns, fires no
-            // event, and leaves the queue as it was. Measured on a five-track
-            // queue — index 3 removed, index 0 did not, no error either time.
-            // Silence would look like the click missed.
+            use slipmat_core::player::PlaybackBackend;
             let model = daemon.model.borrow();
             if index == model.player.queue_position && !model.player.queue.is_empty() {
                 return Some(Event::Error {
@@ -884,25 +1187,55 @@ fn answer(
                 });
             }
             drop(model);
-            daemon.send(Command::RemoveFromQueue { index });
+            match daemon.playback_backend {
+                PlaybackBackend::FairPlay => {
+                    use slipmat_core::player::fairplay::FairPlayCommand;
+                    if let Some(ref fp) = *daemon.fairplay.borrow() {
+                        fp.send(FairPlayCommand::RemoveFromQueue { index });
+                    }
+                }
+                PlaybackBackend::Sidecar => {
+                    daemon.send(Command::RemoveFromQueue { index });
+                }
+            }
             None
         }
         Request::MoveInQueue { from, to } => {
-            // Optimistic, like the GTK client's drag: the mirror moves now and
-            // MusicKit's echo confirms it, so a client redrawing from the next
-            // snapshot does not see the row spring back.
-            if daemon.model.borrow_mut().player.move_item(from, to) {
-                daemon.send(Command::MoveInQueue { from, to });
-                let (items, position) = daemon.model.borrow().queue();
-                return Some(Event::Queue { items, position });
+            use slipmat_core::player::PlaybackBackend;
+            match daemon.playback_backend {
+                PlaybackBackend::FairPlay => {
+                    use slipmat_core::player::fairplay::FairPlayCommand;
+                    if let Some(ref fp) = *daemon.fairplay.borrow() {
+                        fp.send(FairPlayCommand::MoveInQueue { from, to });
+                    }
+                    daemon.model.borrow_mut().player.move_item(from, to);
+                    let (items, position) = daemon.model.borrow().queue();
+                    return Some(Event::Queue { items, position });
+                }
+                PlaybackBackend::Sidecar => {
+                    if daemon.model.borrow_mut().player.move_item(from, to) {
+                        daemon.send(Command::MoveInQueue { from, to });
+                        let (items, position) = daemon.model.borrow().queue();
+                        return Some(Event::Queue { items, position });
+                    }
+                }
             }
             None
         }
         Request::ClearQueue => {
+            use slipmat_core::player::PlaybackBackend;
             tracing::info!("clearing the queue");
-            daemon.send(Command::ClearQueue);
-            // The mirror follows the sidecar's own event as always (rule 3);
-            // this is the half MusicKit cannot know about.
+            match daemon.playback_backend {
+                PlaybackBackend::FairPlay => {
+                    use slipmat_core::player::fairplay::FairPlayCommand;
+                    if let Some(ref fp) = *daemon.fairplay.borrow() {
+                        fp.send(FairPlayCommand::Stop);
+                    }
+                }
+                PlaybackBackend::Sidecar => {
+                    daemon.send(Command::ClearQueue);
+                }
+            }
             *daemon.last_queue.borrow_mut() = None;
             *daemon.pending_start.borrow_mut() = None;
             daemon.resume_at.set(None);
@@ -910,10 +1243,23 @@ fn answer(
             slipmat_core::session::clear();
             None
         }
-        Request::Write { action, id } => {
-            write(daemon, action, id);
+        Request::Write { action, id, kind } => {
+            write(daemon, action, id, kind);
             None
         }
+        Request::CreatePlaylist { name, ids } => {
+            crate::playlists::create(daemon, name, ids);
+            None
+        }
+        Request::AddToPlaylist {
+            playlist,
+            name,
+            ids,
+        } => {
+            crate::playlists::add(daemon, playlist, name, ids);
+            None
+        }
+        Request::EditablePlaylists => Some(crate::playlists::editable(daemon)),
         Request::Refresh => {
             refresh_library(daemon);
             None
@@ -922,10 +1268,172 @@ fn answer(
             route_transport(daemon, transport);
             None
         }
+        // Counted in `client`, where the connection's lifetime is.
+        Request::Window => None,
+        Request::Raise => {
+            if daemon.windows.get() > 0 {
+                daemon.publish(Event::Raise);
+            }
+            None
+        }
+        Request::IconChanged => {
+            if let Some(handle) = daemon.tray.borrow().clone() {
+                tokio::task::spawn_local(async move {
+                    handle.update(|tray| tray.reload_icon()).await;
+                });
+            }
+            None
+        }
+        Request::Account => {
+            look_up_region(daemon);
+            Some(Event::Account(account(daemon)))
+        }
+        Request::RecentlyAdded => {
+            recently_added(daemon);
+            None
+        }
+        Request::FairPlayAuth { username, password } => {
+            fairplay_auth(daemon, username, password);
+            None
+        }
+        Request::FairPlayChallengeReply { code } => {
+            fairplay_challenge_reply(daemon, code);
+            None
+        }
+    }
+}
+
+/// The account as it stands: signed in or not, the region, the library.
+fn account(daemon: &Daemon) -> slipmat_core::ipc::Account {
+    let model = daemon.model.borrow();
+    let signed_in = model.stage == Stage::Ready
+        && model
+            .tokens
+            .as_ref()
+            .is_some_and(|t| t.authorized && t.music_user_token.is_some());
+    let storefront = model
+        .tokens
+        .as_ref()
+        .filter(|_| signed_in)
+        .map(|t| t.storefront.clone());
+    let region = daemon
+        .region
+        .borrow()
+        .as_ref()
+        .filter(|(code, _)| Some(code) == storefront.as_ref())
+        .map(|(_, name)| name.clone());
+    slipmat_core::ipc::Account {
+        signed_in,
+        storefront,
+        region,
+        songs: model.library.tracks.len(),
+        albums: model.library.albums.len(),
+        artists: model.library.artists.len(),
+        playlists: model.library.playlists.len(),
+    }
+}
+
+/// Ask Apple what was added lately, and tell every client. Asked each time:
+/// the list is short and changes as the person adds things.
+fn recently_added(daemon: &Rc<Daemon>) {
+    let Some(client) = daemon.library_client() else {
+        daemon.publish(Event::Recent {
+            entries: Vec::new(),
+        });
+        return;
+    };
+    let daemon = daemon.clone();
+    tokio::task::spawn_local(async move {
+        let entries = match client.recently_added().await {
+            Ok(entries) => entries,
+            Err(err) => {
+                tracing::warn!(%err, "recently added unavailable");
+                Vec::new()
+            }
+        };
+        daemon.publish(Event::Recent { entries });
+    });
+}
+
+/// Ask Apple what the storefront is called, once per storefront, and tell
+/// every client when it answers. A miss leaves the code to stand on its own.
+fn look_up_region(daemon: &Rc<Daemon>) {
+    let Some(client) = daemon.library_client() else {
+        return;
+    };
+    let code = client.storefront().to_owned();
+    if daemon
+        .region
+        .borrow()
+        .as_ref()
+        .is_some_and(|(known, _)| *known == code)
+    {
+        return;
+    }
+    // Marked before asking, so a second request does not ask again.
+    *daemon.region.borrow_mut() = Some((code.clone(), code.to_uppercase()));
+    let daemon = daemon.clone();
+    tokio::task::spawn_local(async move {
+        if let Ok(Some(name)) = client.storefront_name().await {
+            *daemon.region.borrow_mut() = Some((code, name));
+            daemon.publish(Event::Account(account(&daemon)));
+        }
+    });
+}
+
+/// Do what was chosen in the tray.
+fn on_tray(daemon: &Rc<Daemon>, action: crate::tray::Action) {
+    use crate::tray::Action;
+    match action {
+        Action::Show if daemon.windows.get() > 0 => daemon.publish(Event::Raise),
+        Action::Show => start_window(),
+        Action::PlayPause => route_transport(daemon, Transport::PlayPause),
+        Action::Next => route_transport(daemon, Transport::Next),
+        Action::Previous => route_transport(daemon, Transport::Previous),
+        Action::Quit => {
+            // Windows are told first, and given a moment to hear it, so they
+            // close rather than report a daemon that vanished.
+            daemon.publish(Event::Quitting);
+            let daemon = daemon.clone();
+            tokio::task::spawn_local(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                daemon.quitting.notify_one();
+            });
+        }
+    }
+}
+
+/// Start a window, when the tray asks for one and none is open: the gpui
+/// client if it was built beside this daemon, else the GTK one.
+fn start_window() {
+    let beside = |name: &str| {
+        std::env::current_exe()
+            .ok()?
+            .parent()
+            .map(|dir| dir.join(name))
+            .filter(|p| p.is_file())
+    };
+    let program = beside("slipmat-gpui")
+        .or_else(|| beside("slipmat"))
+        .unwrap_or_else(|| "slipmat".into());
+    match tokio::process::Command::new(&program)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+    {
+        // Waited on so it is reaped when it closes, rather than left a zombie.
+        Ok(mut child) => {
+            tokio::task::spawn_local(async move {
+                let _ = child.wait().await;
+            });
+        }
+        Err(err) => tracing::warn!(?program, %err, "could not start a window"),
     }
 }
 
 pub(crate) fn route_transport(daemon: &Rc<Daemon>, transport: Transport) {
+    use slipmat_core::player::PlaybackBackend;
+
     if matches!(
         transport,
         Transport::Next | Transport::Previous | Transport::Seek { .. }
@@ -934,16 +1442,62 @@ pub(crate) fn route_transport(daemon: &Rc<Daemon>, transport: Transport) {
         daemon.resume_at.set(None);
         daemon.restore_start.set(None);
     }
-    // A restored queue has no current item, so MusicKit's `play` does nothing
-    // until the current queue entry has been opened.
-    if matches!(transport, Transport::Play | Transport::PlayPause) && needs_opening(daemon) {
-        let index = daemon.model.borrow().player.queue_position;
-        tracing::info!(index, "nothing is open yet — opening the queue first");
-        daemon.send(Command::ChangeToIndex { index });
-    }
-    if let Some(command) = command_for(transport) {
-        tracing::debug!(cmd = command.name(), "transport");
-        daemon.send(command);
+
+    let use_sidecar = daemon.playback_backend == PlaybackBackend::Sidecar;
+
+    if use_sidecar {
+        // A restored queue has no current item, so MusicKit's `play` does nothing
+        // until the current queue entry has been opened.
+        if matches!(transport, Transport::Play | Transport::PlayPause) && needs_opening(daemon) {
+            let index = daemon.model.borrow().player.queue_position;
+            tracing::info!(index, "nothing is open yet — opening the queue first");
+            daemon.send(Command::ChangeToIndex { index });
+        }
+        if let Some(command) = command_for(transport) {
+            tracing::debug!(cmd = command.name(), "transport");
+            daemon.send(command);
+        }
+    } else if let Some(ref fp) = *daemon.fairplay.borrow() {
+        use slipmat_core::player::fairplay::FairPlayCommand;
+        match transport {
+            Transport::Play => fp.send(FairPlayCommand::Play),
+            Transport::Pause => fp.send(FairPlayCommand::Pause),
+            Transport::PlayPause => {
+                if daemon.model.borrow().player.state.is_playing() {
+                    fp.send(FairPlayCommand::Pause);
+                } else {
+                    fp.send(FairPlayCommand::Play);
+                }
+            }
+            Transport::Next => fp.send(FairPlayCommand::Next),
+            Transport::Previous => fp.send(FairPlayCommand::Previous),
+            Transport::Seek { position_ms } => {
+                fp.send(FairPlayCommand::Seek { position_ms });
+            }
+            Transport::SetQuality { quality } => fp.send(FairPlayCommand::SetQuality(quality)),
+            // The modes are ours to keep: there is no MusicKit to echo them back.
+            Transport::SetAutoplay { autoplay } => {
+                daemon.model.borrow_mut().player.autoplay = autoplay;
+                daemon.publish_snapshot();
+                if autoplay {
+                    crate::fairplay::maybe_autoplay(daemon);
+                }
+            }
+            Transport::SetShuffle { shuffle } => {
+                daemon.model.borrow_mut().player.shuffle = shuffle;
+                fp.send(FairPlayCommand::SetShuffle(shuffle));
+                daemon.publish_snapshot();
+            }
+            Transport::SetRepeat { mode } => {
+                daemon.model.borrow_mut().player.repeat = mode;
+                fp.send(FairPlayCommand::SetRepeat(mode));
+                daemon.publish_snapshot();
+                crate::fairplay::maybe_autoplay(daemon);
+            }
+            Transport::SetVolume { .. } => {}
+        }
+    } else {
+        tracing::debug!(?transport, "FairPlay backend: player not ready yet");
     }
     match transport {
         Transport::SetVolume { volume } => {
@@ -962,8 +1516,205 @@ pub(crate) fn route_transport(daemon: &Rc<Daemon>, transport: Transport) {
             daemon.model.borrow_mut().player.seeked_to(position_ms);
             daemon.publish_snapshot();
         }
+        Transport::SetAutoplay { autoplay } => crate::prefs::set_autoplay(autoplay),
+        Transport::SetQuality { quality } => {
+            crate::prefs::set_quality(quality);
+            daemon.model.borrow_mut().quality = Some(quality);
+            daemon.publish_snapshot();
+        }
         _ => {}
     }
+}
+
+/// Start FairPlay authentication on a background thread.
+///
+/// The DRM library **blocks** during authentication — including during 2FA.
+/// Running it inline would deadlock the event loop. So we grab the DrmBackend
+/// (which is `Send`), spawn the blocking call on a real OS thread, and use
+/// channels to shuttle the 2FA exchange.
+fn fairplay_auth(daemon: &Rc<Daemon>, username: String, password: String) {
+    use slipmat_core::player::PlaybackBackend;
+
+    if daemon.playback_backend != PlaybackBackend::FairPlay {
+        daemon.publish(Event::Error {
+            detail: "FairPlay auth requested but backend is not FairPlay".into(),
+        });
+        return;
+    }
+
+    let drm = {
+        let fp = daemon.fairplay.borrow();
+        let Some(ref player) = *fp else {
+            daemon.publish(Event::Error {
+                detail: "FairPlay player not initialised yet".into(),
+            });
+            return;
+        };
+        player.drm()
+    };
+
+    let events = daemon.events.clone();
+    let result_events = daemon.events.clone();
+    let (challenge_tx, challenge_rx) = std::sync::mpsc::channel::<String>();
+    *daemon.fairplay_challenge_tx.borrow_mut() = Some(challenge_tx);
+
+    std::thread::spawn(move || {
+        let auth_cb: slipmat_core::player::fairplay::AuthPromptFn =
+            Box::new(move |prompt: &str| {
+                let _ = events.send(Event::FairPlayChallenge {
+                    prompt: prompt.to_string(),
+                });
+                challenge_rx.recv().ok()
+            });
+
+        let result = drm.authenticate(FAIRPLAY_DEVICE, &username, &password, Some(auth_cb));
+
+        let (success, detail) = match result {
+            Ok(()) => (true, "FairPlay authentication succeeded".into()),
+            Err(e) => (false, format!("{e:#}")),
+        };
+
+        let _ = result_events.send(Event::FairPlayAuthResult { success, detail });
+    });
+}
+
+/// Who the DRM library tells Apple it is running on.
+const FAIRPLAY_DEVICE: &str =
+    "Music/4.9/Android/10/Slipmat Linux/0000000/en-US/en-US/0000000000000000";
+
+/// Sign FairPlay in from the session Apple's library kept last time, and
+/// ask for a password only if that fails — the way the sidecar's cookie
+/// keeps the web sign-in. The library blocks, so on a thread of its own.
+fn resume_fairplay(
+    daemon: &Rc<Daemon>,
+    drm: std::sync::Arc<slipmat_core::player::fairplay::DrmBackend>,
+) {
+    daemon.fairplay_resuming.set(true);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(drm.resume(FAIRPLAY_DEVICE));
+    });
+    let daemon = daemon.clone();
+    tokio::task::spawn_local(async move {
+        let resumed = rx.await;
+        daemon.fairplay_resuming.set(false);
+        match resumed {
+            Ok(Ok(())) => daemon.publish(Event::FairPlayAuthResult {
+                success: true,
+                detail: "FairPlay session resumed".into(),
+            }),
+            Ok(Err(err)) => {
+                tracing::info!(%err, "no FairPlay session to resume; asking to sign in");
+                daemon.publish(Event::FairPlayAuthNeeded);
+            }
+            Err(_) => daemon.publish(Event::FairPlayAuthNeeded),
+        }
+    });
+}
+
+/// Forward a 2FA code to the waiting FairPlay auth thread.
+fn fairplay_challenge_reply(daemon: &Rc<Daemon>, code: String) {
+    if let Some(tx) = daemon.fairplay_challenge_tx.borrow().as_ref() {
+        let _ = tx.send(code);
+    }
+}
+
+/// Create the FairPlay player when the backend is FairPlay and tokens have
+/// arrived. Called on every token refresh; returns early if the player already
+/// exists or the backend is Sidecar.
+fn maybe_init_fairplay(daemon: &Rc<Daemon>) {
+    use slipmat_core::player::PlaybackBackend;
+    use slipmat_core::player::fairplay::FairPlayPlayer;
+
+    if daemon.playback_backend != PlaybackBackend::FairPlay {
+        return;
+    }
+    if daemon.fairplay.borrow().is_some() {
+        return;
+    }
+
+    let lib64_dir = slipmat_core::paths::config_dir().map(|d| d.join("drm/rootfs/system/lib64"));
+    let Some(lib64_dir) = lib64_dir else {
+        tracing::warn!("FairPlay: cannot determine library path");
+        return;
+    };
+
+    if !lib64_dir.exists() {
+        tracing::warn!(
+            path = %lib64_dir.display(),
+            "FairPlay: Android libraries not found — run scripts/fetch-fairplay-libs.sh"
+        );
+        return;
+    }
+
+    let quality = crate::prefs::quality();
+    match FairPlayPlayer::new(lib64_dir, quality) {
+        Ok((player, mut evt_rx)) => {
+            tracing::info!(?quality, "FairPlay player initialised");
+            {
+                let mut model = daemon.model.borrow_mut();
+                model.quality = Some(quality);
+                model.player.autoplay = crate::prefs::autoplay();
+            }
+            let drm = player.drm();
+            *daemon.fairplay.borrow_mut() = Some(player);
+            resume_fairplay(daemon, drm);
+
+            let d = daemon.clone();
+            tokio::task::spawn_local(async move {
+                while let Some(event) = evt_rx.recv().await {
+                    fold_fairplay_event(&d, event);
+                }
+                tracing::info!("FairPlay event stream ended");
+            });
+        }
+        Err(err) => {
+            tracing::error!(%err, "FairPlay player failed to initialise");
+            daemon.publish(Event::Error {
+                detail: format!("FairPlay init failed: {err:#}"),
+            });
+        }
+    }
+}
+
+/// Translate a FairPlay player event into the daemon's model and publish it.
+fn fold_fairplay_event(daemon: &Rc<Daemon>, mut event: PlayerEvent) {
+    crate::fairplay::name(&daemon.fairplay_known.borrow(), &mut event);
+    daemon.model.borrow_mut().player.apply(&event);
+    match &event {
+        PlayerEvent::NowPlaying { .. } | PlayerEvent::Queue(_) => metadata_arrived(daemon),
+        PlayerEvent::PlaybackState { .. } | PlayerEvent::Position { .. } => {
+            daemon.publish_snapshot();
+        }
+        PlayerEvent::Error { code, detail } => {
+            tracing::warn!(code, detail, "FairPlay error");
+            daemon.publish(Event::Error {
+                detail: detail.clone(),
+            });
+        }
+        _ => {}
+    }
+}
+
+/// The FairPlay queue, its cover and the snapshot, after the items changed or
+/// were newly named — the same three the sidecar path publishes per queue event.
+pub(crate) fn metadata_arrived(daemon: &Rc<Daemon>) {
+    fetch_artwork(daemon);
+    fetch_lyrics(daemon);
+    save_session(daemon);
+    crate::fairplay::maybe_autoplay(daemon);
+    let (items, position) = daemon.model.borrow().queue();
+    daemon.publish(Event::Queue { items, position });
+    daemon.publish_snapshot();
+}
+
+/// Tell MusicKit whether to autoplay, as was last chosen. Sent each time a
+/// signed-in player starts: MusicKit forgets, and the web page's own memory
+/// of it is not ours to trust.
+fn apply_autoplay(daemon: &Daemon) {
+    daemon.send(Command::SetAutoplay {
+        autoplay: crate::prefs::autoplay(),
+    });
 }
 
 /// Fetch the current track's cover, if we do not already have it.
@@ -1014,16 +1765,90 @@ fn fetch_artwork(daemon: &Rc<Daemon>) {
     });
 }
 
+/// Look up the current track's lyrics, once per track.
+///
+/// Announces the change at once with no lyrics, so a client stops showing the
+/// last song's words the moment the song changes rather than when the next
+/// fetch lands.
+/// How long a lookup that could not reach anyone waits before trying again.
+const LYRICS_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn fetch_lyrics(daemon: &Rc<Daemon>) {
+    if !daemon.lyrics_wanted.get() {
+        return;
+    }
+    let query = daemon.model.borrow().current_item().and_then(|item| {
+        let key = item.catalog_id.clone().or_else(|| item.id.clone())?;
+        (!item.title.is_empty()).then(|| {
+            (
+                key,
+                LyricsQuery {
+                    catalog_id: item.catalog_id.clone(),
+                    title: item.title.clone(),
+                    artist: item.artist.clone(),
+                    album: item.album.clone(),
+                    duration_ms: item.duration_ms,
+                },
+            )
+        })
+    });
+    let key = query.as_ref().map(|(k, _)| k.clone());
+    if key == daemon.lyrics.borrow().0 {
+        return;
+    }
+    let client = daemon.client();
+    // **Wait for the token rather than settle without Apple.** A restored
+    // session asks for the first track's lyrics before the sidecar has handed
+    // over a token, and LRCLIB alone has none for much of a library — so that
+    // track showed "no lyrics" for as long as it played. The key is left unset
+    // so the token's arrival looks it up again.
+    let waiting = client.is_none() && query.as_ref().is_some_and(|(_, q)| q.catalog_id.is_some());
+    *daemon.lyrics.borrow_mut() = (if waiting { None } else { key.clone() }, None);
+    daemon.publish(Event::Lyrics {
+        track_id: key,
+        lyrics: None,
+    });
+    let Some((key, query)) = query.filter(|_| !waiting) else {
+        return;
+    };
+    let daemon = daemon.clone();
+    tokio::task::spawn_local(async move {
+        // **"Could not find out" is not "there are none".** Offline for a
+        // moment, the track would have said "no lyrics" until it ended; it
+        // stays "looking" and asks again a little later instead.
+        let Some(found) = lyrics::fetch(client, query).await else {
+            tokio::time::sleep(LYRICS_RETRY).await;
+            if daemon.lyrics.borrow().0.as_deref() == Some(key.as_str()) {
+                daemon.lyrics.borrow_mut().0 = None;
+                fetch_lyrics(&daemon);
+            }
+            return;
+        };
+        if daemon.lyrics.borrow().0.as_deref() != Some(key.as_str()) {
+            return;
+        }
+        tracing::debug!(lines = found.lines.len(), source = %found.source, "lyrics");
+        daemon.lyrics.borrow_mut().1 = Some(found.clone());
+        daemon.publish(Event::Lyrics {
+            track_id: Some(key),
+            lyrics: Some(found),
+        });
+    });
+}
+
 /// Change what Apple holds for this account.
 ///
 /// Two routes out, and the client does not need to know which: adding and
 /// favouriting go over REST, while removing and un-favouriting can only be done
 /// by MusicKit itself — the identical REST calls answer
 /// `400 Insufficient Permissions`.
-fn write(daemon: &Rc<Daemon>, action: WriteAction, id: String) {
+fn write(daemon: &Rc<Daemon>, action: WriteAction, id: String, kind: LibraryKind) {
     match action {
         WriteAction::RemoveFromLibrary => {
-            daemon.send(Command::RemoveFromLibrary { id });
+            daemon.send(Command::RemoveFromLibrary {
+                id,
+                kind: kind.as_api().into(),
+            });
             return;
         }
         WriteAction::Unfavorite => {
@@ -1041,9 +1866,11 @@ fn write(daemon: &Rc<Daemon>, action: WriteAction, id: String) {
     };
     let daemon = daemon.clone();
     tokio::task::spawn_local(async move {
+        if action == WriteAction::AddToLibrary {
+            return add_to_library(&daemon, &client, kind, &id).await;
+        }
         let result = match action {
-            WriteAction::Favorite => client.add_to_favorites("songs", &id).await,
-            WriteAction::AddToLibrary => client.add_to_library("songs", &id).await,
+            WriteAction::Favorite => client.add_to_favorites(kind.as_api(), &id).await,
             _ => unreachable!("handled above"),
         };
         match result {
@@ -1064,6 +1891,42 @@ fn write(daemon: &Rc<Daemon>, action: WriteAction, id: String) {
     });
 }
 
+/// Add `ids` (comma-separated) to the library **one at a time**, each tried
+/// twice. An artist's ten albums in one request answered `500 Service failure:
+/// Cloud Library`, and the same albums one by one went through.
+async fn add_to_library(daemon: &Rc<Daemon>, client: &Client, kind: LibraryKind, ids: &str) {
+    let ids: Vec<&str> = ids.split(',').filter(|id| !id.is_empty()).collect();
+    let mut added = 0;
+    let mut last_err = None;
+    for id in &ids {
+        let mut result = client.add_to_library(kind.as_api(), id).await;
+        if result.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            result = client.add_to_library(kind.as_api(), id).await;
+        }
+        match result {
+            Ok(()) => added += 1,
+            Err(err) => {
+                tracing::warn!(?err, %id, ?kind, "adding to library failed");
+                last_err = Some(err);
+            }
+        }
+    }
+    tracing::info!(added, asked = ids.len(), ?kind, "library add sent");
+    let text = match (ids.len(), added) {
+        (_, 0) => {
+            let detail = last_err.map_or_else(|| "Nothing was added".into(), |e| format!("{e}"));
+            return daemon.publish(Event::Error { detail });
+        }
+        (1, _) => "Sent to your library".to_owned(),
+        (n, k) if k == n => format!("Sent all {n} to your library"),
+        (n, k) => format!("Sent {k} of {n} to your library; Apple refused the rest"),
+    };
+    // 202: Apple took it, and the re-read is what will show it.
+    daemon.publish(Event::Notice { text });
+    refresh_library(daemon);
+}
+
 /// Re-read the library from Apple and tell clients it moved.
 ///
 /// Spawned, and at most one at a time: a client hammering a reload button must
@@ -1078,7 +1941,7 @@ fn maybe_refresh_library(daemon: &Rc<Daemon>) {
     }
 }
 
-fn refresh_library(daemon: &Rc<Daemon>) -> bool {
+pub(crate) fn refresh_library(daemon: &Rc<Daemon>) -> bool {
     let Some(client) = daemon.library_client() else {
         return false;
     };
@@ -1198,13 +2061,15 @@ fn search(daemon: &Rc<Daemon>, query: String, filter: CatalogFilter, offset: usi
 
     let daemon = daemon.clone();
     tokio::task::spawn_local(async move {
+        let started = std::time::Instant::now();
         let found = client
             .search(&query, filter.types(), catalog::CATALOG_LIMIT, offset)
             .await;
+        let ms = started.elapsed().as_millis();
         match found {
             Ok(results) => {
                 let (entries, paged) = catalog::catalog_rows(filter, results, offset == 0);
-                tracing::info!(%query, ?filter, offset, rows = entries.len(), "searched");
+                tracing::info!(%query, ?filter, offset, rows = entries.len(), ms, "searched");
                 daemon.publish(Event::Results {
                     query,
                     entries,
@@ -1220,6 +2085,80 @@ fn search(daemon: &Rc<Daemon>, query: String, filter: CatalogFilter, offset: usi
                     detail: format!("{err}"),
                 });
             }
+        }
+    });
+}
+
+/// The names a credit could mean, most specific first: "A & B" is a duo
+/// that may have a page of its own, and failing that, A.
+fn credited(name: &str) -> Vec<String> {
+    let mut names = vec![name.trim().to_owned()];
+    let first = [" & ", ", ", " feat. ", " ft. ", " x ", "、"]
+        .iter()
+        .filter_map(|sep| name.find(sep))
+        .min()
+        .map(|at| name[..at].trim().to_owned());
+    names.extend(first.filter(|f| !f.is_empty() && *f != names[0]));
+    names
+}
+
+/// Open the page of the artist a track credits: Apple Music's, with their
+/// whole catalogue, and the library's own artist only when Apple cannot be
+/// asked or has nobody by that name.
+fn open_artist(daemon: &Rc<Daemon>, credit: String) {
+    let names = credited(&credit);
+    let in_library = {
+        let model = daemon.model.borrow();
+        names.iter().find_map(|name| {
+            model
+                .library
+                .artists
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(name))
+                .map(|a| {
+                    let kind = if a.library {
+                        PageKind::LibraryArtist
+                    } else {
+                        PageKind::Artist
+                    };
+                    (kind, a.id.clone())
+                })
+        })
+    };
+    let Some(client) = daemon.client() else {
+        daemon.publish(Event::Error {
+            detail: "Not signed in yet".into(),
+        });
+        return;
+    };
+    let daemon = daemon.clone();
+    tokio::task::spawn_local(async move {
+        for name in &names {
+            let found = client
+                .search(name, CatalogFilter::Artists.types(), 5, 0)
+                .await;
+            let artists = match found {
+                Ok(results) => results.artists,
+                Err(err) => {
+                    tracing::warn!(?err, %name, "looking up an artist failed");
+                    continue;
+                }
+            };
+            // The exact name if Apple has it; its best guess only for the
+            // whole credit, never for a name cut out of one.
+            let pick = artists
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(name))
+                .or_else(|| artists.first().filter(|_| *name == names[0]));
+            if let Some(artist) = pick {
+                return open_page(&daemon, PageKind::Artist, artist.id.clone());
+            }
+        }
+        match in_library {
+            Some((kind, id)) => open_page(&daemon, kind, id),
+            None => daemon.publish(Event::Error {
+                detail: format!("Apple Music has no page for {credit}"),
+            }),
         }
     });
 }
@@ -1240,6 +2179,7 @@ fn open_page(daemon: &Rc<Daemon>, kind: PageKind, id: String) {
 
     let daemon = daemon.clone();
     tokio::task::spawn_local(async move {
+        let started = std::time::Instant::now();
         // **An artist page is their albums, not their tracks**, which is why
         // this is not one call with a different id. Catalog and library are
         // separate for the other reason: the two id spaces are not
@@ -1280,13 +2220,17 @@ fn open_page(daemon: &Rc<Daemon>, kind: PageKind, id: String) {
             }
         };
 
+        let ms = started.elapsed().as_millis();
         match fetched {
-            Ok((header, entries)) => daemon.publish(Event::Page {
-                kind,
-                id,
-                header,
-                entries,
-            }),
+            Ok((header, entries)) => {
+                tracing::info!(?kind, %id, rows = entries.len(), ms, "page opened");
+                daemon.publish(Event::Page {
+                    kind,
+                    id,
+                    header,
+                    entries,
+                })
+            }
             Err(err) => {
                 tracing::warn!(?err, %id, "opening a page failed");
                 daemon.publish(Event::Error {
@@ -1302,7 +2246,7 @@ fn open_page(daemon: &Rc<Daemon>, kind: PageKind, id: String) {
 /// The arithmetic is `slipmat_core::queue`'s, the same the GTK client uses —
 /// which is the point of it living there. Two implementations would be two
 /// answers to "which song did they click".
-fn play(daemon: &Daemon, ids: &[String], index: usize, start: Start) {
+fn play(daemon: &Rc<Daemon>, ids: &[String], index: usize, start: Start) {
     let visible: Vec<Option<String>> = ids.iter().cloned().map(Some).collect();
     let row = if start.reorders() {
         // Shuffle: the entry point is the random part (#147).
@@ -1311,7 +2255,7 @@ fn play(daemon: &Daemon, ids: &[String], index: usize, start: Start) {
         index
     };
 
-    let dead = daemon.model.borrow().dead_ids.clone();
+    let dead = unplayable(daemon);
     let (songs, start_id) = queue_from_ids(&visible, row, &dead);
     if songs.is_empty() {
         daemon.publish(Event::Error {
@@ -1332,15 +2276,31 @@ fn play(daemon: &Daemon, ids: &[String], index: usize, start: Start) {
         start_id.clone()
     };
     *daemon.last_queue.borrow_mut() = Some((songs.clone(), start_id));
-    if let Some(shuffle) = start.mode(true) {
-        daemon.send(Command::SetShuffle { shuffle });
+
+    use slipmat_core::player::PlaybackBackend;
+    if daemon.playback_backend == PlaybackBackend::FairPlay {
+        crate::fairplay::learn_queue(daemon, &songs);
+        if let Some(ref fp) = *daemon.fairplay.borrow() {
+            use slipmat_core::player::fairplay::FairPlayCommand;
+            fp.send(FairPlayCommand::SetQueue {
+                catalog_ids: songs,
+                start: position,
+                start_playing: true,
+            });
+        } else {
+            tracing::warn!("FairPlay backend selected but player not ready");
+        }
+    } else {
+        if let Some(shuffle) = start.mode(true) {
+            daemon.send(Command::SetShuffle { shuffle });
+        }
+        daemon.send(Command::SetQueue {
+            songs,
+            start_position: position,
+            start_playing: true,
+            start_time_ms: 0,
+        });
     }
-    daemon.send(Command::SetQueue {
-        songs,
-        start_position: position,
-        start_playing: true,
-        start_time_ms: 0,
-    });
 }
 
 /// A row to open a shuffle on.
@@ -1363,7 +2323,9 @@ fn random_row(len: usize) -> usize {
 /// **Loaded, not started.** A daemon that makes noise because it was started is
 /// worse than an app that does — nobody asked, and it may have been started by
 /// a login script.
-fn restore_session(daemon: &Daemon) {
+fn restore_session(daemon: &Rc<Daemon>) {
+    use slipmat_core::player::PlaybackBackend;
+
     let Some(session) = slipmat_core::session::load() else {
         return;
     };
@@ -1374,8 +2336,6 @@ fn restore_session(daemon: &Daemon) {
         position_ms = session.position_ms,
         "restoring the last session"
     );
-    // Sequential: the saved order *is* what was playing, and `start` indexes
-    // into it (#152).
     {
         let mut model = daemon.model.borrow_mut();
         model.player.queue_position = start;
@@ -1385,16 +2345,35 @@ fn restore_session(daemon: &Daemon) {
     daemon
         .resume_at
         .set((session.position_ms > 0).then_some(session.position_ms));
-    daemon.send(Command::SetShuffle { shuffle: false });
-    let wanted = session.songs.get(start).cloned();
-    *daemon.pending_start.borrow_mut() = wanted.clone();
-    *daemon.last_queue.borrow_mut() = Some((session.songs.clone(), wanted));
-    daemon.send(Command::SetQueue {
-        songs: session.songs,
-        start_position: start,
-        start_playing: false,
-        start_time_ms: session.position_ms,
-    });
+
+    match daemon.playback_backend {
+        PlaybackBackend::FairPlay => {
+            use slipmat_core::player::fairplay::FairPlayCommand;
+            crate::fairplay::learn_queue(daemon, &session.songs);
+            if let Some(ref player) = *daemon.fairplay.borrow() {
+                player.send(FairPlayCommand::SetQueue {
+                    catalog_ids: session.songs.clone(),
+                    start,
+                    start_playing: false,
+                });
+            }
+            let wanted = session.songs.get(start).cloned();
+            *daemon.pending_start.borrow_mut() = wanted.clone();
+            *daemon.last_queue.borrow_mut() = Some((session.songs, wanted));
+        }
+        PlaybackBackend::Sidecar => {
+            daemon.send(Command::SetShuffle { shuffle: false });
+            let wanted = session.songs.get(start).cloned();
+            *daemon.pending_start.borrow_mut() = wanted.clone();
+            *daemon.last_queue.borrow_mut() = Some((session.songs.clone(), wanted));
+            daemon.send(Command::SetQueue {
+                songs: session.songs,
+                start_position: start,
+                start_playing: false,
+                start_time_ms: session.position_ms,
+            });
+        }
+    }
 }
 
 fn restore_queue_selection(daemon: &Daemon) {
@@ -1472,6 +2451,8 @@ fn command_for(transport: Transport) -> Option<Command> {
         Transport::SetVolume { .. } => return None,
         Transport::SetShuffle { shuffle } => Command::SetShuffle { shuffle },
         Transport::SetRepeat { mode } => Command::SetRepeat { mode },
+        Transport::SetAutoplay { autoplay } => Command::SetAutoplay { autoplay },
+        Transport::SetQuality { .. } => return None,
     })
 }
 
@@ -1480,6 +2461,16 @@ mod tests {
     use super::*;
     use slipmat_core::music::types::{Artwork, Track, TrackId};
     use slipmat_core::player::protocol::{Item, Queue, RepeatMode, Tokens};
+
+    #[test]
+    fn a_credit_names_the_whole_act_then_its_lead() {
+        assert_eq!(credited("Daft Punk"), vec!["Daft Punk"]);
+        assert_eq!(credited("A & B, C"), vec!["A & B, C", "A"]);
+        assert_eq!(
+            credited("Lead feat. Guest"),
+            vec!["Lead feat. Guest", "Lead"]
+        );
+    }
 
     #[test]
     fn idle_shutdown_keeps_buffering_alive_but_releases_unused_players() {
@@ -1515,6 +2506,7 @@ mod tests {
         Rc::new(Daemon {
             model: RefCell::new(Model::new()),
             sidecar: RefCell::new(None),
+            parking: crate::park::Parking::default(),
             events,
             restored: std::cell::Cell::new(false),
             restarts: std::cell::Cell::new(0),
@@ -1530,11 +2522,24 @@ mod tests {
             authorization_generation: std::cell::Cell::new(0),
             automatic_refresh: std::cell::Cell::new(None),
             art_for: RefCell::new(None),
+            lyrics: RefCell::new((None, None)),
+            lyrics_wanted: std::cell::Cell::new(false),
+            presence: RefCell::new(None),
+            windows: std::cell::Cell::new(0),
+            region: RefCell::new(None),
+            tray: RefCell::new(None),
+            tray_shows: RefCell::new(Default::default()),
             clients: std::cell::Cell::new(0),
             idle: std::cell::Cell::new(false),
             wake: tokio::sync::Notify::new(),
             mixer: None,
             quitting: tokio::sync::Notify::new(),
+            playback_backend: slipmat_core::player::PlaybackBackend::default(),
+            fairplay: RefCell::new(None),
+            fairplay_challenge_tx: RefCell::new(None),
+            fairplay_known: RefCell::default(),
+            autoplay_seed: RefCell::default(),
+            fairplay_resuming: std::cell::Cell::new(false),
         })
     }
 
@@ -1564,6 +2569,7 @@ mod tests {
                 year: String::new(),
                 favorite: false,
                 in_library: true,
+                popular: false,
                 library_id: None,
                 id: TrackId(title.into()),
                 catalog_id: Some(title.into()),
@@ -1805,6 +2811,7 @@ mod tests {
             year: String::new(),
             favorite: false,
             in_library: true,
+            popular: false,
             library_id: Some("old-library-id".into()),
             id: TrackId("old-library-id".into()),
             catalog_id: Some("old-catalog-id".into()),
@@ -1998,6 +3005,47 @@ mod tests {
                 "{verb:?} mapped to {sent:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_account_says_signed_in_only_with_a_token_that_can_play() {
+        let daemon = daemon();
+        let signed_out = account(&daemon);
+        assert!(!signed_out.signed_in);
+        assert_eq!(signed_out.storefront, None, "no region before signing in");
+
+        {
+            let mut model = daemon.model.borrow_mut();
+            model.stage = Stage::Ready;
+            model.tokens = Some(slipmat_core::player::protocol::Tokens {
+                developer_token: "dev".into(),
+                music_user_token: Some("user".into()),
+                storefront: "tw".into(),
+                authorized: true,
+            });
+        }
+        *daemon.region.borrow_mut() = Some(("tw".into(), "Taiwan".into()));
+        let signed_in = account(&daemon);
+        assert!(signed_in.signed_in);
+        assert_eq!(signed_in.storefront.as_deref(), Some("tw"));
+        assert_eq!(signed_in.region.as_deref(), Some("Taiwan"));
+    }
+
+    #[test]
+    fn lyrics_wait_for_the_token_rather_than_settle_without_apple() {
+        // A restored session asks before the sidecar has handed over a token.
+        // Looking now would ask LRCLIB alone and mark the track as done; it
+        // must stay unmarked so the token's arrival looks it up again.
+        let daemon = daemon();
+        daemon.lyrics_wanted.set(true);
+        daemon.model.borrow_mut().player.now_playing = Some(slipmat_core::player::protocol::Item {
+            catalog_id: Some("1650841512".into()),
+            title: "KICK BACK".into(),
+            ..Default::default()
+        });
+        assert!(daemon.client().is_none(), "the test needs no token");
+        fetch_lyrics(&daemon);
+        assert_eq!(daemon.lyrics.borrow().0, None, "marked as looked up");
     }
 
     #[test]

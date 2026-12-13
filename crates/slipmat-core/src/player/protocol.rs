@@ -105,6 +105,9 @@ pub enum Command {
     SetShuffle { shuffle: bool },
     #[serde(rename = "setRepeat")]
     SetRepeat { mode: RepeatMode },
+    /// MusicKit's own autoplay: similar songs once the queue runs out.
+    #[serde(rename = "setAutoplay")]
+    SetAutoplay { autoplay: bool },
 
     /// Apple's own sign-in, shown exactly once.
     #[serde(rename = "showLogin")]
@@ -113,15 +116,16 @@ pub enum Command {
     Hide,
     #[serde(rename = "authorize")]
     Authorize,
-    /// Take a song out of the library. Carries the **library** id (`i.…`), not
-    /// the catalog one — the two id spaces are not interchangeable and this
-    /// endpoint only knows the first.
+    /// Take a song or album out of the library. Carries the **library** id
+    /// (`i.…` or `l.…`), not the catalog one — the two id spaces are not
+    /// interchangeable and this endpoint only knows the first. `kind` is the
+    /// path segment, `songs` or `albums`; a sidecar older than it removes songs.
     ///
     /// Routed through the sidecar rather than `music/client.rs` because only
     /// MusicKit's own client can do it; Apple documents no REST endpoint. See
     /// issue #34.
     #[serde(rename = "removeFromLibrary")]
-    RemoveFromLibrary { id: String },
+    RemoveFromLibrary { id: String, kind: String },
     /// Un-star a song. Carries the **catalog** id, unlike the removal above.
     ///
     /// Also sidecar-only: the identical path over REST with our token answers
@@ -169,6 +173,7 @@ impl Command {
             Self::Seek { .. } => "seek",
             Self::SetShuffle { .. } => "setShuffle",
             Self::SetRepeat { .. } => "setRepeat",
+            Self::SetAutoplay { .. } => "setAutoplay",
             Self::RefreshTokens => "refreshTokens",
             Self::ShowLogin => "showLogin",
             Self::Authorize => "authorize",
@@ -240,6 +245,9 @@ pub enum Event {
         shuffle: bool,
         #[serde(default)]
         repeat: RepeatMode,
+        /// Absent from a sidecar older than autoplay, which never had it on.
+        #[serde(default)]
+        autoplay: bool,
     },
 
     /// A non-fatal gap — usually an event name this MusicKit version lacks.
@@ -260,6 +268,16 @@ pub enum Event {
 
     #[serde(rename = "nowPlaying")]
     NowPlaying { item: Option<Item>, queue: Queue },
+
+    /// What is streaming: the bitrate in kbps, and the asset flavor it was
+    /// read from when MusicKit exposes one. Either may be missing.
+    #[serde(rename = "quality")]
+    Quality {
+        #[serde(default)]
+        kbps: Option<u32>,
+        #[serde(default)]
+        flavor: Option<String>,
+    },
 
     #[serde(rename = "position", rename_all = "camelCase")]
     Position {
@@ -515,6 +533,51 @@ pub struct Item {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn modes_read_autoplay_and_an_older_sidecar_means_it_is_off() {
+        let on: Event = serde_json::from_str(
+            r#"{"event":"modes","shuffle":false,"repeat":"none","autoplay":true}"#,
+        )
+        .expect("parses");
+        assert!(matches!(on, Event::Modes { autoplay: true, .. }));
+        let old: Event = serde_json::from_str(r#"{"event":"modes","shuffle":true,"repeat":"all"}"#)
+            .expect("parses");
+        assert!(matches!(
+            old,
+            Event::Modes {
+                shuffle: true,
+                autoplay: false,
+                ..
+            }
+        ));
+        let sent = serde_json::to_value(Command::SetAutoplay { autoplay: true }).expect("encodes");
+        assert_eq!(sent["cmd"], "setAutoplay");
+        assert_eq!(sent["autoplay"], true);
+    }
+
+    #[test]
+    fn quality_reads_with_or_without_what_musickit_exposes() {
+        let full: Event =
+            serde_json::from_str(r#"{"event":"quality","kbps":256,"flavor":"28:ctrp256"}"#)
+                .expect("parses");
+        assert!(matches!(
+            full,
+            Event::Quality {
+                kbps: Some(256),
+                ..
+            }
+        ));
+        let bare: Event = serde_json::from_str(r#"{"event":"quality","kbps":null,"flavor":null}"#)
+            .expect("parses");
+        assert!(matches!(
+            bare,
+            Event::Quality {
+                kbps: None,
+                flavor: None
+            }
+        ));
+    }
+
     use super::*;
 
     #[test]
@@ -747,6 +810,7 @@ mod tests {
         // them yields a well-formed command that quietly does nothing.
         let remove = serde_json::to_value(Command::RemoveFromLibrary {
             id: "i.RBrxxaLS1BA3Jv5".into(),
+            kind: "songs".into(),
         })
         .unwrap();
         assert_eq!(remove["cmd"], "removeFromLibrary");
@@ -766,7 +830,11 @@ mod tests {
         );
 
         assert_eq!(
-            Command::RemoveFromLibrary { id: String::new() }.name(),
+            Command::RemoveFromLibrary {
+                id: String::new(),
+                kind: String::new(),
+            }
+            .name(),
             "removeFromLibrary"
         );
         assert_eq!(

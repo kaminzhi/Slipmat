@@ -10,7 +10,7 @@
 
 use relm4::ComponentSender;
 
-use super::{AppModel, CommandMsg, Stage};
+use super::{AppModel, AppMsg, CommandMsg, Stage};
 use crate::daemon;
 use slipmat_core::ipc::{Event, Request, Stage as DaemonStage, Transport};
 
@@ -145,6 +145,18 @@ impl AppModel {
                     self.forget_session(sender);
                 }
             }
+            // The GTK client does not draw lyrics yet; the terminal does.
+            Event::Lyrics { .. } => {}
+            // The tray brings windows forward by announcing them, which this
+            // client does not; its own window is raised by launching again.
+            Event::Raise => {}
+            // Only answers a request this client does not make.
+            Event::Account(_) => {}
+            // Answers a request this client does not make.
+            Event::Recent { .. } => {}
+            // Quit from the tray: the player is going, on purpose. Leaving
+            // too, rather than redialling — which would start it straight back.
+            Event::Quitting => crate::notify::quit_cleanly(),
             Event::LibraryChanged => {
                 tracing::info!("the daemon refreshed the library");
                 self.reload_from_cache(sender);
@@ -169,6 +181,15 @@ impl AppModel {
                 // and does its own filtering, sorting and grids, which is
                 // presentation rather than something to ask across a socket.
             }
+            Event::FairPlayAuthNeeded => {}
+            Event::FairPlayChallenge { prompt } => {
+                sender.input(AppMsg::FairPlayChallenge(prompt));
+            }
+            Event::FairPlayAuthResult { success, detail } => {
+                sender.input(AppMsg::FairPlayAuthResult { success, detail });
+            }
+            Event::Notice { text } => self.toast(&text),
+            Event::EditablePlaylists { .. } => {}
             Event::Error { detail } => self.toast(&detail),
         }
     }

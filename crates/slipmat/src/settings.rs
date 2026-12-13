@@ -13,6 +13,7 @@
 //! got mangled would be absurd.
 
 use relm4::gtk::glib::{self, KeyFile, KeyFileFlags};
+use slipmat_core::player::PlaybackBackend;
 
 const GROUP: &str = "Slipmat";
 
@@ -115,9 +116,6 @@ pub struct Settings {
     pub playlist_sort_reversed: bool,
     pub section: Section,
     pub show_sidebar: bool,
-    /// Whether the current cover is painted behind the player, blurred. On by
-    /// default.
-    pub player_backdrop: bool,
     /// Notify when the track changes. Off by default (`bool`'s default).
     pub notify_track_change: bool,
     /// Playlists pinned to the sidebar, in the order they were put there.
@@ -126,6 +124,8 @@ pub struct Settings {
     /// A pinned row is a playlist you own, and the two id spaces are not
     /// interchangeable — a catalog id 404s against `/me/library`.
     pub pinned_playlists: Vec<String>,
+    /// Which playback backend to use. Defaults to Sidecar (Widevine).
+    pub playback_backend: PlaybackBackend,
 }
 
 /// Separates pins in the ini. KeyFile's own list separator, so a hand-edited
@@ -185,13 +185,11 @@ impl Default for Settings {
             // Visible on a first run: a sidebar nobody has hidden yet should
             // be there to be found.
             show_sidebar: true,
-            // Not `bool`'s default: the backdrop is the app's own look, and
-            // #145 explicitly asked for it to stay on for everyone else.
-            player_backdrop: true,
             notify_track_change: false,
             // Nothing pinned until somebody pins something. An app that
             // guesses which playlists matter to you gets it wrong.
             pinned_playlists: Vec::new(),
+            playback_backend: PlaybackBackend::default(),
         }
     }
 }
@@ -228,9 +226,6 @@ impl Settings {
         if let Ok(show) = file.boolean(GROUP, "show-sidebar") {
             settings.show_sidebar = show;
         }
-        if let Ok(on) = file.boolean(GROUP, "player-backdrop") {
-            settings.player_backdrop = on;
-        }
         if let Ok(accent) = file.string(GROUP, "accent") {
             settings.accent = accent.into();
         }
@@ -264,6 +259,9 @@ impl Settings {
         if let Ok(pinned) = file.string(GROUP, "pinned-playlists") {
             settings.pinned_playlists = parse_pins(&pinned);
         }
+        if let Ok(backend) = file.string(GROUP, "playback-backend") {
+            settings.playback_backend = PlaybackBackend::parse(&backend);
+        }
         tracing::debug!(?settings, "loaded settings");
         settings
     }
@@ -283,7 +281,6 @@ impl Settings {
         file.set_boolean(GROUP, "notify-track-change", self.notify_track_change);
         file.set_string(GROUP, "section", self.section.as_str());
         file.set_boolean(GROUP, "show-sidebar", self.show_sidebar);
-        file.set_boolean(GROUP, "player-backdrop", self.player_backdrop);
         file.set_string(GROUP, "accent", &self.accent);
         file.set_string(GROUP, "sort", &self.sort);
         file.set_boolean(GROUP, "sort-reversed", self.sort_reversed);
@@ -298,6 +295,7 @@ impl Settings {
             "pinned-playlists",
             &join_pins(&self.pinned_playlists),
         );
+        file.set_string(GROUP, "playback-backend", self.playback_backend.as_str());
 
         if let Err(err) = std::fs::create_dir_all(dir) {
             tracing::warn!(?err, "could not create config directory");
@@ -371,14 +369,6 @@ mod tests {
     fn the_sidebar_starts_visible() {
         // Not bool's default: a sidebar nobody has hidden should be findable.
         assert!(Settings::default().show_sidebar);
-    }
-
-    #[test]
-    fn the_backdrop_starts_on() {
-        // Not `bool`'s default. #145 asked for a way *out* of the backdrop and
-        // said to leave it on for everyone else, so a forgotten `..default()`
-        // that silently turned it off would be the opposite of the request.
-        assert!(Settings::default().player_backdrop);
     }
 
     #[test]

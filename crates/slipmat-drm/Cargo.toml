@@ -1,0 +1,26 @@
+[package]
+name = "slipmat-drm"
+description = "FairPlay DRM bridge: FFI to Apple's Android FairPlay libraries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+anyhow.workspace = true
+gstreamer = { version = "0.23", optional = true }
+gstreamer-app = { version = "0.23", optional = true }
+libc = "0.2"
+reqwest.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[features]
+default = ["gst"]
+gst = ["dep:gstreamer", "dep:gstreamer-app"]
+
+[build-dependencies]
+cc = "1"

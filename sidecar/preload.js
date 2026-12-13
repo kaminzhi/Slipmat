@@ -203,18 +203,56 @@ function emitModes() {
   emit('modes', {
     shuffle: (pick(() => music.shuffleMode) ?? 0) === 1,
     repeat: ['none', 'one', 'all'][pick(() => music.repeatMode) ?? 0] ?? 'none',
+    autoplay: !!pick(() => music.autoplayEnabled),
   })
 }
 
-function wireEvents() {
-  on('playbackStateDidChange', () =>
-    emit('playbackState', { state: stateName(pick(() => music.playbackState) ?? 0) }))
+// **256 kbps, asked for.** The web player streams AAC at 64 or 256 kbps, and
+// its asset picker falls back to 64 when nothing says otherwise. `bitrate` is
+// MusicKit's documented setting for this; a MusicKit without it is left alone.
+function askForHighBitrate() {
+  const high = pick(() => window.MusicKit.PlaybackBitrate.HIGH) ?? 256
+  if (pick(() => music.bitrate) === high) return
+  try {
+    music.bitrate = high
+  } catch (err) {
+    ipcRenderer.send('slipmat:event', {
+      event: 'hook-warning',
+      detail: `could not ask for ${high} kbps: ${err && err.message}`,
+    })
+  }
+}
 
-  on('nowPlayingItemDidChange', () =>
+// What is actually streaming: the bitrate the current item's asset was
+// picked at (its flavor ends in it, e.g. "28:ctrp256"), else the setting.
+// Sent only when it changes, since it is asked for on every state change.
+let lastQuality = null
+function emitQuality() {
+  const flavor = pick(() => music.nowPlayingItem.flavor)
+  const fromFlavor = typeof flavor === 'string' ? flavor.match(/(\d+)$/) : null
+  const kbps = Number(fromFlavor ? fromFlavor[1] : pick(() => music.bitrate)) || null
+  const quality = { kbps, flavor: typeof flavor === 'string' ? flavor : null }
+  const key = JSON.stringify(quality)
+  if (key === lastQuality) return
+  lastQuality = key
+  emit('quality', quality)
+}
+
+function wireEvents() {
+  // The asset — and so the bitrate — is chosen as an item starts to play,
+  // which is a state change rather than the item change before it.
+  on('playbackStateDidChange', () => {
+    emit('playbackState', { state: stateName(pick(() => music.playbackState) ?? 0) })
+    emitQuality()
+  })
+
+  on('nowPlayingItemDidChange', () => {
     emit('nowPlaying', {
       item: serializeItem(pick(() => music.nowPlayingItem)),
       queue: currentQueue('position'),
-    }))
+    })
+    emitQuality()
+  })
 
   on('playbackTimeDidChange', () =>
     emit('position', {
@@ -225,6 +263,8 @@ function wireEvents() {
   // Shuffle and repeat. Without these the Rust mirror never learns the mode,
   // so its toggle reads false forever and every click sends "on" again.
   on('shuffleModeDidChange', emitModes)
+  // Autoplay: Apple's own "keep playing similar songs once the queue ends".
+  on('autoplayEnabledDidChange', emitModes)
   on('repeatModeDidChange', emitModes)
 
   // Subscribed separately and reported separately. Collapsing them into one
@@ -448,6 +488,15 @@ const commands = {
     // itself has changed even though no item was added or removed.
     emit('queue', currentQueue('items'))
   },
+  // MusicKit refuses quietly where it cannot autoplay (anything but songs,
+  // or no subscription): the echo says what it actually did.
+  setAutoplay: ({ autoplay }) => {
+    if (!music || !('autoplayEnabled' in music)) {
+      throw new Error('this MusicKit build has no autoplay')
+    }
+    music.autoplayEnabled = !!autoplay
+    emitModes()
+  },
   setRepeat: ({ mode }) => {
     // MusicKit: 0 none, 1 one, 2 all
     music.repeatMode = mode === 'one' ? 1 : mode === 'all' ? 2 : 0
@@ -472,9 +521,12 @@ const commands = {
   //     forms fail the same way they do over REST: `?ids[songs]=` gives 405 and
   //     `/songs?ids=` gives 400. Favourites are the other way round — there it
   //     is the query form that works.
-  removeFromLibrary: ({ id }) =>
-    libraryWrite('remove', id, () =>
-      music.api.delete('/v1/me/library/songs/' + encodeURIComponent(id))),
+  // `kind` is a path segment, so only the two this app removes get through.
+  removeFromLibrary: ({ id, kind = 'songs' }) =>
+    libraryWrite('remove', id, () => {
+      if (kind !== 'songs' && kind !== 'albums') throw new Error(`cannot remove ${kind}`)
+      return music.api.delete(`/v1/me/library/${kind}/` + encodeURIComponent(id))
+    }),
   unfavorite: ({ id }) =>
     libraryWrite('unfavorite', id, () =>
       music.api.delete('/v1/me/favorites?ids[songs]=' + encodeURIComponent(id))),
@@ -544,6 +596,7 @@ function wire(trigger) {
       return false
     }
   }
+  askForHighBitrate()
   wireEvents()
 
   // The developer token can land a beat after MusicKit itself. main.js also

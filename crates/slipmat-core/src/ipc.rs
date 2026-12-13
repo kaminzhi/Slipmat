@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::sort::SortBy;
 
 use crate::entry::Entry;
+use crate::player::fairplay::Quality;
 use crate::player::protocol::{Item, RepeatMode};
 use crate::queue::Start;
 
@@ -152,6 +153,37 @@ pub enum Request {
     #[serde(rename = "subscribe")]
     Subscribe,
 
+    /// Who is signed in, where, and how much is in the library.
+    #[serde(rename = "account")]
+    Account,
+
+    /// Albums and playlists added lately, newest first. Asked of Apple each
+    /// time — it is a short list, and a stale one would be the wrong answer.
+    #[serde(rename = "recentlyAdded")]
+    RecentlyAdded,
+
+    /// This connection is a window, which [`Event::Raise`] can bring forward.
+    /// Lets the daemon tell "show the window" from "start one": the tray's
+    /// one entry means either, depending on whether a window is open.
+    #[serde(rename = "window")]
+    Window,
+
+    /// Bring an open window forward: what a second launch asks for instead of
+    /// opening another.
+    #[serde(rename = "raise")]
+    Raise,
+
+    /// The app icon was chosen or reset ([`crate::app_icon`]): the tray
+    /// should draw it again.
+    #[serde(rename = "iconChanged")]
+    IconChanged,
+
+    /// The current track's lyrics, as far as the daemon has them. Asked for on
+    /// attach for the same reason as `stage`: [`Event::Lyrics`] only fires when
+    /// the track changes or a fetch lands.
+    #[serde(rename = "lyrics")]
+    Lyrics,
+
     /// Show Apple's own sign-in.
     ///
     /// **The one thing that needs a window**, and the daemon has none of its
@@ -209,6 +241,12 @@ pub enum Request {
     #[serde(rename = "open")]
     Open { kind: PageKind, id: String },
 
+    /// Open an artist's page knowing only the name a track credits — a
+    /// track carries no artist id. Answered with [`Event::Page`], or an
+    /// error naming who could not be found.
+    #[serde(rename = "openArtist")]
+    OpenArtist { name: String },
+
     /// Grow the queue MusicKit already holds, without rebuilding it.
     ///
     /// **Not a `Play`**, and that is the point: rebuilding a queue to add a
@@ -234,9 +272,32 @@ pub enum Request {
     #[serde(rename = "clearQueue")]
     ClearQueue,
 
-    /// Change what Apple holds for this account.
+    /// Change what Apple holds for this account. `kind` is what `id` names;
+    /// absent from older clients, which only ever wrote songs.
     #[serde(rename = "write")]
-    Write { action: WriteAction, id: String },
+    Write {
+        action: WriteAction,
+        id: String,
+        #[serde(default)]
+        kind: LibraryKind,
+    },
+
+    /// Make a library playlist, with these songs (catalog ids) in it.
+    #[serde(rename = "createPlaylist")]
+    CreatePlaylist { name: String, ids: Vec<String> },
+
+    /// Append songs (catalog ids) to a library playlist. `name` is only for
+    /// saying where they went.
+    #[serde(rename = "addToPlaylist")]
+    AddToPlaylist {
+        playlist: String,
+        name: String,
+        ids: Vec<String>,
+    },
+
+    /// The playlists songs can be added to; answered by `EditablePlaylists`.
+    #[serde(rename = "editablePlaylists")]
+    EditablePlaylists,
 
     /// Re-read the library from Apple. Happens on its own once tokens arrive;
     /// this is for a client offering a reload button.
@@ -259,6 +320,19 @@ pub enum Request {
         #[serde(default)]
         start: PlayMode,
     },
+
+    /// Authenticate the FairPlay backend with an Apple ID.
+    ///
+    /// Only meaningful when `playback-backend=fairplay`. The daemon forwards
+    /// the credentials to the DRM library; a 2FA challenge comes back as
+    /// [`Event::FairPlayChallenge`], and the client answers with
+    /// [`Request::FairPlayChallengeReply`].
+    #[serde(rename = "fairplayAuth")]
+    FairPlayAuth { username: String, password: String },
+
+    /// Answer a 2FA challenge from FairPlay authentication.
+    #[serde(rename = "fairplayChallengeReply")]
+    FairPlayChallengeReply { code: String },
 
     /// Stop the daemon: stop playing, save the session, exit.
     ///
@@ -331,6 +405,26 @@ pub enum WriteAction {
     Unfavorite,
     AddToLibrary,
     RemoveFromLibrary,
+}
+
+/// What a library write is about, in Apple's plural (`ids[albums]=`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LibraryKind {
+    #[default]
+    Songs,
+    Albums,
+    Playlists,
+}
+
+impl LibraryKind {
+    pub fn as_api(self) -> &'static str {
+        match self {
+            Self::Songs => "songs",
+            Self::Albums => "albums",
+            Self::Playlists => "playlists",
+        }
+    }
 }
 
 /// Which library section to browse.
@@ -410,6 +504,16 @@ pub enum Transport {
     SetRepeat {
         mode: RepeatMode,
     },
+    /// Turn Apple Music's autoplay on or off. Kept by the daemon as a
+    /// preference and applied again whenever the player starts.
+    SetAutoplay {
+        autoplay: bool,
+    },
+    /// Which rendition the FairPlay player streams, from the next track on.
+    /// Kept by the daemon as a preference. The web player has no such choice.
+    SetQuality {
+        quality: Quality,
+    },
 }
 
 /// Daemon → client.
@@ -471,6 +575,35 @@ pub enum Event {
         entries: Vec<Entry>,
     },
 
+    /// Lyrics for `track_id`. `lyrics` is `None` while they are being looked
+    /// for and empty when there are none, so a client can say which.
+    ///
+    /// **Carries the track it answers**, like `Results` carries its query: a
+    /// fetch for the last track can land after the next one has started.
+    #[serde(rename = "lyrics")]
+    Lyrics {
+        track_id: Option<String>,
+        lyrics: Option<crate::lyrics::Lyrics>,
+    },
+
+    /// The account, answering [`Request::Account`] — and again when the
+    /// region's name arrives, which is a request to Apple.
+    #[serde(rename = "account")]
+    Account(Account),
+
+    /// Recently added albums and playlists, answering [`Request::RecentlyAdded`].
+    #[serde(rename = "recent")]
+    Recent { entries: Vec<Entry> },
+
+    /// Come to the front: somebody asked for the window from the tray.
+    #[serde(rename = "raise")]
+    Raise,
+
+    /// The daemon is leaving on purpose — the tray's Quit — and the player
+    /// with it. A window has nothing left to drive and closes.
+    #[serde(rename = "quitting")]
+    Quitting,
+
     /// The library changed under a client — a refresh landed, or a write
     /// settled. **An invalidation, not the rows**: a client asks for the page
     /// it is drawing rather than having 535 pushed at it.
@@ -481,9 +614,38 @@ pub enum Event {
     #[serde(rename = "libraryRefreshing")]
     LibraryRefreshing { refreshing: bool },
 
+    /// The FairPlay backend initialised and needs authentication. The client
+    /// should show a login dialog and send [`Request::FairPlayAuth`].
+    #[serde(rename = "fairplayAuthNeeded")]
+    FairPlayAuthNeeded,
+
+    /// FairPlay needs a 2FA code. The client shows a dialog and answers with
+    /// [`Request::FairPlayChallengeReply`].
+    #[serde(rename = "fairplayChallenge")]
+    FairPlayChallenge { prompt: String },
+
+    /// FairPlay authentication completed — either succeeded or failed.
+    #[serde(rename = "fairplayAuthResult")]
+    FairPlayAuthResult { success: bool, detail: String },
+
+    /// The playlists songs can be added to, newest edit first.
+    #[serde(rename = "editablePlaylists")]
+    EditablePlaylists { playlists: Vec<PlaylistChoice> },
+
+    /// Something asked for has been done, in words for a person.
+    #[serde(rename = "notice")]
+    Notice { text: String },
+
     /// Something went wrong that a person should see.
     #[serde(rename = "error")]
     Error { detail: String },
+}
+
+/// A playlist offered as somewhere to put songs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistChoice {
+    pub id: String,
+    pub name: String,
 }
 
 /// One row of the queue.
@@ -515,6 +677,21 @@ impl From<&Item> for QueueItem {
     }
 }
 
+/// The account as a client can show it. **No name, no email**: Apple does not
+/// hand those to a web player's token, and nothing here asks for them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Account {
+    /// Signed in with a subscription that can play.
+    pub signed_in: bool,
+    /// The storefront code, `tw`, and its name, `Taiwan`, once Apple says.
+    pub storefront: Option<String>,
+    pub region: Option<String>,
+    pub songs: usize,
+    pub albums: usize,
+    pub artists: usize,
+    pub playlists: usize,
+}
+
 /// What is playing, flattened for a client that only draws.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Snapshot {
@@ -536,7 +713,23 @@ pub struct Snapshot {
     pub volume: f64,
     pub shuffle: bool,
     pub repeat: RepeatMode,
+    /// Similar songs follow once the queue runs out, as Apple Music's own
+    /// autoplay does. Absent from a daemon older than it.
+    #[serde(default)]
+    pub autoplay: bool,
     pub can_next: bool,
+    /// The bitrate streaming now, in kbps: AAC 256 on the web player when it
+    /// is asked for, 64 when it is not. Absent when the sidecar cannot tell.
+    #[serde(default)]
+    pub quality_kbps: Option<u32>,
+    /// `ALAC`, `AAC`, `HE-AAC`: what `quality_kbps` is a bitrate of, when the
+    /// player says.
+    #[serde(default)]
+    pub quality_codec: Option<String>,
+    /// The rendition chosen, when the player offers a choice — the FairPlay
+    /// player does, the web player does not.
+    #[serde(default)]
+    pub quality: Option<Quality>,
     pub can_previous: bool,
 }
 

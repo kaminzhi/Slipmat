@@ -14,11 +14,18 @@
 //! pool — this process waits on I/O, it does not compute.
 
 mod bus;
+mod discord;
+mod fairplay;
 mod heal;
 mod library;
 mod mixer;
+mod park;
+mod playlists;
+mod prefs;
+mod remote;
 mod serve;
 mod state;
+mod tray;
 mod watchdog;
 
 use anyhow::{Context, Result};
